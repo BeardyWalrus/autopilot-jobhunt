@@ -9,6 +9,18 @@ reconstructed from git history.
 
 ## [Unreleased]
 
+### Fixed
+- **Each company keeps only its own listings.** A `site:` web search on a shared
+  job site (one company's Workday tenant) also returned other employers' Workday
+  listings, and the scan saved them all under the company searched. Search hits
+  are now kept only when they're on the company's search domain, and the next
+  scan takes other employers' listings still marked new off the saved results
+  (a copy is kept as `state/results.pre-other-employers.json`).
+- **A job's location comes from its posting.** The scoring prompt labelled the
+  company's usual locations as the job's location, so a Mexico City role at an
+  Aberdeen company was saved as Aberdeen. It now asks for the posting's own
+  location, or Unknown.
+
 ### Changed
 - **Docker image publishes on every merge to `main` again.** `:latest` on GHCR is
   rebuilt whenever a merge touches the image, so fixes are ready to pull straight
