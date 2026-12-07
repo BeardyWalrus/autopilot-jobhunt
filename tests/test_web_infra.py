@@ -2,6 +2,7 @@
 import json
 import sys
 import types
+from datetime import datetime
 
 import pytest
 
@@ -29,9 +30,8 @@ def test_write_schedule_preserves_existing_config(tmp_path, monkeypatch):
     assert cfg["schedule"] == {"enabled": True, "time": "06:30"}
 
 
-class _FakeNow:
-    def strftime(self, fmt):
-        return "2026-01-01" if "%Y" in fmt else "02:00"
+def _FakeNow():
+    return datetime(2026, 1, 1, 2, 0, 15)
 
 
 class _FakePopen:
@@ -63,6 +63,37 @@ def test_scheduler_tick_fires_at_time(monkeypatch):
     # same day -> does not fire twice
     sched._tick(_FakeNow())
     assert fired == [1]
+
+
+def test_next_run_after():
+    on = {"enabled": True, "time": "02:00"}
+    assert scheduler.next_run_after(on, datetime(2026, 12, 7, 13, 18)) == "2026-12-08T02:00:00"
+    assert scheduler.next_run_after(on, datetime(2026, 12, 8, 1, 59)) == "2026-12-08T02:00:00"
+    # During the minute it's due and before it fires, it's still today's.
+    assert scheduler.next_run_after(on, datetime(2026, 12, 8, 2, 0, 20)) == "2026-12-08T02:00:00"
+    assert scheduler.next_run_after(on, datetime(2026, 12, 8, 2, 0, 20), fired_today=True) == "2026-12-09T02:00:00"
+    assert scheduler.next_run_after({"enabled": False, "time": "02:00"}, datetime(2026, 12, 7)) is None
+    assert scheduler.next_run_after({"enabled": True, "time": "soon"}, datetime(2026, 12, 7)) is None
+
+
+def test_next_run_is_known_as_soon_as_the_schedule_is_turned_on(tmp_path, monkeypatch):
+    # Switched on mid-afternoon with no restart and no tick yet: the answer is
+    # already tomorrow's run, not blank.
+    monkeypatch.chdir(tmp_path)
+    sched = scheduler.DailyScheduler()
+    assert sched.next_run_now(datetime(2026, 12, 7, 13, 18)) is None
+    scheduler.write_schedule(True, "02:00")
+    assert sched.next_run_now(datetime(2026, 12, 7, 13, 18)) == "2026-12-08T02:00:00"
+
+
+def test_scheduler_tick_sets_next_run(monkeypatch):
+    monkeypatch.setattr(scheduler, "read_schedule", lambda: {"enabled": True, "time": "02:00"})
+    monkeypatch.setattr(scheduler.runner, "start", lambda: None)
+    sched = scheduler.DailyScheduler()
+    sched._tick(datetime(2026, 12, 7, 13, 18))
+    assert sched.next_run == "2026-12-08T02:00:00"
+    sched._tick(datetime(2026, 12, 8, 2, 0, 10))  # fires
+    assert sched.next_run == "2026-12-09T02:00:00"
 
 
 def test_scheduler_tick_disabled_clears_next_run(monkeypatch):

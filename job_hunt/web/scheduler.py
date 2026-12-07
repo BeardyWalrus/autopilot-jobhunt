@@ -11,7 +11,7 @@ same runner, so they can never overlap.
 """
 import json
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from job_hunt.log import get_logger
 from job_hunt.web.paths import config_path
@@ -38,6 +38,23 @@ def write_schedule(enabled: bool, at_time: str) -> dict:
     return {"enabled": bool(enabled), "time": at_time}
 
 
+def next_run_after(sched: dict, now: datetime, fired_today: bool = False) -> str | None:
+    """When the schedule will next start a scan, as local ISO time, or None
+    when it's off or its time can't be read."""
+    if not sched.get("enabled"):
+        return None
+    try:
+        hour, minute = (int(part) for part in str(sched.get("time", "")).split(":"))
+        at = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    except ValueError:
+        return None
+    # The tick fires during the matching minute, so a run due this minute
+    # that hasn't fired yet is still today's.
+    if fired_today or now >= at + timedelta(minutes=1):
+        at += timedelta(days=1)
+    return at.isoformat()
+
+
 class DailyScheduler:
     def __init__(self, poll_seconds: int = 30) -> None:
         self._poll = poll_seconds
@@ -45,6 +62,13 @@ class DailyScheduler:
         self._thread: threading.Thread | None = None
         self._last_fired_date: str | None = None
         self.next_run: str | None = None
+
+    def next_run_now(self, now: datetime | None = None) -> str | None:
+        """Worked out from the saved schedule each time, so the answer is right
+        straight after the schedule changes, before the next tick."""
+        now = now or datetime.now()
+        fired_today = self._last_fired_date == now.strftime("%Y-%m-%d")
+        return next_run_after(read_schedule(), now, fired_today)
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -71,11 +95,14 @@ class DailyScheduler:
         today = now.strftime("%Y-%m-%d")
         if now.strftime("%H:%M") == sched["time"] and self._last_fired_date != today:
             self._last_fired_date = today
+            self.next_run = next_run_after(sched, now, fired_today=True)
             if runner.running:
                 logger.info("Scheduled scan skipped — a scan is already running.")
                 return
             logger.info(f"Scheduled scan firing at {sched['time']}")
             runner.start()
+            return
+        self.next_run = next_run_after(sched, now, self._last_fired_date == today)
 
 
 scheduler = DailyScheduler()
