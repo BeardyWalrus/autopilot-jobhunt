@@ -537,6 +537,7 @@ def test_schedule_roundtrip_and_validation(client):
     assert c.put("/api/schedule", json={"enabled": True, "time": "02:30"}).status_code == 200
     got = c.get("/api/schedule").json()
     assert got["enabled"] is True and got["time"] == "02:30"
+    assert got["next_run"] and got["next_run"].endswith("T02:30:00")  # known at once, no restart
     assert json.loads((tmp / "config.json").read_text())["schedule"]["time"] == "02:30"
 
     assert c.put("/api/schedule", json={"enabled": True, "time": "25:99"}).status_code == 400

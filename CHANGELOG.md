@@ -10,6 +10,7 @@ reconstructed from git history.
 ## [Unreleased]
 
 ### Fixed
+- The schedule's next run shows when the daily scan will next start, straight after it's turned on, instead of staying blank.
 - **Each company keeps only its own listings.** A `site:` web search on a shared
   job site (one company's Workday tenant) also returned other employers' Workday
   listings, and the scan saved them all under the company searched. Search hits

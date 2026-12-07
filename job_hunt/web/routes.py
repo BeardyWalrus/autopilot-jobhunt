@@ -632,7 +632,7 @@ def results_history() -> dict:
 
 @router.get("/schedule")
 def get_schedule() -> dict:
-    return {**read_schedule(), "next_run": scheduler.next_run, "scan_running": runner.running}
+    return {**read_schedule(), "next_run": scheduler.next_run_now(), "scan_running": runner.running}
 
 
 @router.put("/schedule")
@@ -641,4 +641,4 @@ def put_schedule(enabled: bool = Body(...), time: str = Body(...)) -> dict:
     if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", time):
         raise HTTPException(400, "time must be 24h HH:MM, e.g. 02:00")
     saved = write_schedule(enabled, time)
-    return {**saved, "next_run": scheduler.next_run}
+    return {**saved, "next_run": scheduler.next_run_now()}
