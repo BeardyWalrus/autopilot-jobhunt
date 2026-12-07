@@ -4,6 +4,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tinyfish import RateLimitError, TinyFish
 
@@ -128,7 +129,7 @@ JOB: 1
 SCORE: 0-100
 TITLE: extracted job title
 STACK: key tech from the posting, comma-separated, max 6 items
-LOCATION: location + remote policy
+LOCATION: where this job is based, from the posting itself, + remote policy (write Unknown if the posting doesn't say; never copy the company's usual locations)
 WORTH: yes or no
 REASON: one sentence on why it fits or doesn't fit the candidate
 ---
@@ -166,6 +167,100 @@ def is_job_url(url: str) -> bool:
 
 def is_ats_listing(url: str) -> bool:
     return bool(ATS_LISTING_RE.match(url))
+
+
+def _host(url: str) -> str:
+    try:
+        host = urlsplit(url if "//" in url else f"//{url}").hostname or ""
+    except ValueError:
+        return ""
+    return host.lower().removeprefix("www.")
+
+
+def on_search_domain(url: str, search_domain: str) -> bool:
+    """True when ``url`` is on the company's own search domain.
+
+    The web search runs as ``site:<search_domain>``, but search engines treat
+    that loosely, especially on shared job sites: a search on one employer's
+    Workday tenant (``abrdn.wd3.myworkdayjobs.com``) also returns other
+    employers' Workday listings. Only links on the search domain itself, or a
+    subdomain of it, belong to the company. A search domain with a path
+    (``boards.greenhouse.io/acme``) must also match that path.
+    """
+    domain = (search_domain or "").strip().lower()
+    domain = re.sub(r"^https?://", "", domain).strip("/")
+    if not domain:
+        return False
+    want_host, _, want_path = domain.partition("/")
+    want_host = want_host.removeprefix("www.")
+    host = _host(url)
+    if not host or not (host == want_host or host.endswith("." + want_host)):
+        return False
+    if want_path:
+        path = urlsplit(url).path.lower().strip("/")
+        return path == want_path or path.startswith(want_path + "/")
+    return True
+
+
+# Shared job sites where each employer has its own subdomain, so a link on the
+# same site but another subdomain is another employer's listing.
+_SHARED_JOB_HOSTS = ("myworkdayjobs.com", "myworkdaysite.com", "icims.com")
+
+
+def _shared_job_host(host: str) -> str | None:
+    for shared in _SHARED_JOB_HOSTS:
+        if host == shared or host.endswith("." + shared):
+            return shared
+    return None
+
+
+def is_other_employers_listing(url: str, company: dict) -> bool:
+    """True for a saved listing that is plainly another employer's: the company
+    is searched on a shared job site (one employer per subdomain) and the link
+    is on that same site under a different employer's subdomain."""
+    domain = str(company.get("search_domain") or "")
+    shared = _shared_job_host(_host(domain))
+    if not shared or _shared_job_host(_host(url)) != shared:
+        return False
+    return not on_search_domain(url, domain)
+
+
+def prune_other_employers(companies: list[dict]) -> int:
+    """Take saved listings that belong to another employer off the results list.
+
+    Earlier scans kept every web-search hit under the company searched, so a
+    company on a shared job site picked up other employers' listings. Only rows
+    still marked "new" are taken off; anything the user marked stays. A copy of
+    the list before the first clean-up is kept as
+    ``results.pre-other-employers.json``. Returns how many rows were taken off.
+    """
+    if not RESULTS_FILE.exists():
+        return 0
+    try:
+        rows = json.loads(RESULTS_FILE.read_text())
+    except Exception:
+        return 0
+    if not isinstance(rows, list):
+        return 0
+    by_name = {c.get("name"): c for c in companies if isinstance(c, dict)}
+    kept = []
+    for row in rows:
+        company = by_name.get(row.get("company")) if isinstance(row, dict) else None
+        if (
+            company
+            and row.get("status", "new") == "new"
+            and is_other_employers_listing(str(row.get("url", "")), company)
+        ):
+            continue
+        kept.append(row)
+    dropped = len(rows) - len(kept)
+    if dropped:
+        backup = RESULTS_FILE.with_name(f"{RESULTS_FILE.stem}.pre-other-employers.json")
+        if not backup.exists():
+            backup.write_text(json.dumps(rows, indent=2))
+        RESULTS_FILE.write_text(json.dumps(kept, indent=2))
+        logger.info(f"Took {dropped} other employer(s)' listing(s) off the saved results")
+    return dropped
 
 
 def load_state() -> dict:
@@ -247,11 +342,22 @@ def discover_job_urls(
         try:
             resp = tf.search.query(query, language="en")
             search_new = 0
+            off_site = 0
             for r in resp.results:
-                if is_job_url(r.url) and _is_new(r.url):
+                if not is_job_url(r.url):
+                    continue
+                # The search engine treats site: loosely; another site's hit is
+                # another employer's listing, not this company's.
+                if not on_search_domain(r.url, company["search_domain"]):
+                    off_site += 1
+                    continue
+                if _is_new(r.url):
                     found_urls.add(r.url)
                     search_new += 1
-            logger.debug(f"  [{company['name']}] Search: {len(resp.results)} results, {search_new} new job URLs")
+            logger.debug(
+                f"  [{company['name']}] Search: {len(resp.results)} results, {search_new} new job URLs"
+                + (f", {off_site} on other sites skipped" if off_site else "")
+            )
             time.sleep(13)
             break
         except RateLimitError:
@@ -447,7 +553,7 @@ def score_jobs(jobs: list[dict], resume: str, config: dict) -> list[dict]:
         return []
 
     jobs_text = "\n\n".join(
-        f"JOB {i + 1}:\nCompany: {j['company']} | Location: {j['location']}\n"
+        f"JOB {i + 1}:\nCompany: {j['company']} (usually hires in: {j['location']})\n"
         f"Title: {j['title']}\nURL: {j['url']}\n"
         f"Content:\n{j.get('content', j.get('snippet', ''))[:1500]}"
         for i, j in enumerate(jobs)
@@ -784,6 +890,11 @@ def run_scan(config: dict, companies: list[dict]) -> None:
     min_score = config.get("candidate", {}).get("min_score", 55)
     top_n = config.get("candidate", {}).get("top_n", 5)
     batch_size = _score_batch_size(config)
+
+    try:
+        prune_other_employers(companies)
+    except Exception as e:
+        logger.warning(f"Could not check saved results for other employers' listings: {e}")
 
     state = load_state()
     seen_urls: set = set(state.get("seen_urls", []))

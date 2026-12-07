@@ -527,3 +527,106 @@ def test_enqueue_rescore_dedups_and_keeps_attempts(tmp_path, monkeypatch):
     q = {j["url"]: j for j in json.loads(scanner.RESCORE_FILE.read_text())}
     assert set(q) == {"u1", "u2"}
     assert q["u1"]["_rescore_attempts"] == 2  # existing entry (and its count) preserved
+
+
+# --- other employers' listings (search_domain checks) ---------------------------
+
+def test_on_search_domain():
+    d = "abrdn.wd3.myworkdayjobs.com"
+    assert scanner.on_search_domain("https://abrdn.wd3.myworkdayjobs.com/en-US/abrdn/job/VP_R1", d)
+    assert not scanner.on_search_domain(
+        "https://blackrock.wd1.myworkdayjobs.com/en-US/BlackRock/job/VP_R264173", d)
+    assert not scanner.on_search_domain(
+        "https://barclays.wd3.myworkdayjobs.com/en-US/Barclays/job/VP_JR1", d)
+    # subdomains and www count as the company's own site
+    assert scanner.on_search_domain("https://www.ithacaenergy.com/careers/job/1", "ithacaenergy.com")
+    assert scanner.on_search_domain("https://jobs.ithacaenergy.com/job/1", "ithacaenergy.com")
+    assert not scanner.on_search_domain("https://notithacaenergy.com/job/1", "ithacaenergy.com")
+    # a search domain with a path must match the path too
+    assert scanner.on_search_domain("https://boards.greenhouse.io/acme/jobs/1", "boards.greenhouse.io/acme")
+    assert not scanner.on_search_domain("https://boards.greenhouse.io/other/jobs/1", "boards.greenhouse.io/acme")
+    assert not scanner.on_search_domain("https://x.co/jobs/1", "")
+
+
+def test_discover_job_urls_skips_search_hits_on_other_sites():
+    # A site: search on one employer's Workday tenant also returns other
+    # employers' Workday listings; only the employer's own are kept.
+    own = "https://abrdn.wd3.myworkdayjobs.com/en-US/abrdn/job/Edinburgh/VP-Finance_R1"
+    other = "https://zoetis.wd5.myworkdayjobs.com/en-US/ext/job/VP-FP-A_JR2"
+    tf = _fake_tf(search_urls=[own, other])
+    company = {"name": "Aberdeen Group", "careers_url": "https://www.aberdeenplc.com/careers",
+               "search_domain": "abrdn.wd3.myworkdayjobs.com",
+               "location": "Aberdeen, UK", "region": "UK"}
+    urls = {j["url"] for j in scanner.discover_job_urls(tf, company, set())}
+    assert own in urls
+    assert other not in urls
+
+
+def test_discover_job_urls_keeps_careers_page_links_on_their_ats():
+    # Links found on the company's own careers page are its own, even on a
+    # third-party job board (Monzo lists its roles on Greenhouse).
+    ats = "https://job-boards.greenhouse.io/monzo/jobs/8146871"
+    tf = _fake_tf(links=[ats])
+    company = {"name": "Monzo", "careers_url": "https://monzo.com/careers/",
+               "search_domain": "monzo.com", "location": "London, UK", "region": "EU"}
+    urls = {j["url"] for j in scanner.discover_job_urls(tf, company, set())}
+    assert ats in urls
+
+
+def test_is_other_employers_listing():
+    abrdn = {"name": "Aberdeen Group", "search_domain": "abrdn.wd3.myworkdayjobs.com"}
+    monzo = {"name": "Monzo", "search_domain": "monzo.com"}
+    assert scanner.is_other_employers_listing(
+        "https://blackrock.wd1.myworkdayjobs.com/en-US/BlackRock/job/VP_R1", abrdn)
+    assert not scanner.is_other_employers_listing(
+        "https://abrdn.wd3.myworkdayjobs.com/en-US/abrdn/job/VP_R1", abrdn)
+    # Not on a shared job site: nothing is assumed about other hosts.
+    assert not scanner.is_other_employers_listing(
+        "https://job-boards.greenhouse.io/monzo/jobs/1", monzo)
+
+
+def test_prune_other_employers(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rows = [
+        {"url": "https://abrdn.wd3.myworkdayjobs.com/en-US/abrdn/job/VP_R1",
+         "company": "Aberdeen Group", "status": "new"},
+        {"url": "https://blackrock.wd1.myworkdayjobs.com/en-US/BlackRock/job/VP_R2",
+         "company": "Aberdeen Group", "status": "new"},
+        {"url": "https://barclays.wd3.myworkdayjobs.com/en-US/Barclays/job/VP_R3",
+         "company": "Aberdeen Group", "status": "applied"},
+        {"url": "https://job-boards.greenhouse.io/monzo/jobs/1",
+         "company": "Monzo", "status": "new"},
+    ]
+    scanner.RESULTS_FILE.parent.mkdir(exist_ok=True)
+    scanner.RESULTS_FILE.write_text(json.dumps(rows))
+    companies = [
+        {"name": "Aberdeen Group", "search_domain": "abrdn.wd3.myworkdayjobs.com"},
+        {"name": "Monzo", "search_domain": "monzo.com"},
+    ]
+    assert scanner.prune_other_employers(companies) == 1
+    kept = {j["url"] for j in json.loads(scanner.RESULTS_FILE.read_text())}
+    assert "https://blackrock.wd1.myworkdayjobs.com/en-US/BlackRock/job/VP_R2" not in kept
+    # what the user marked stays, and other companies are untouched
+    assert "https://barclays.wd3.myworkdayjobs.com/en-US/Barclays/job/VP_R3" in kept
+    assert "https://job-boards.greenhouse.io/monzo/jobs/1" in kept
+    backup = scanner.RESULTS_FILE.with_name("results.pre-other-employers.json")
+    assert len(json.loads(backup.read_text())) == 4
+    # a second pass finds nothing more and leaves the first backup alone
+    assert scanner.prune_other_employers(companies) == 0
+
+
+def test_score_prompt_asks_for_the_postings_own_location(monkeypatch):
+    seen = {}
+
+    def fake_llm(config, messages, **kwargs):
+        seen["prompt"] = messages[0]["content"]
+        return "JOB: 1\nSCORE: 80\nTITLE: CFO\nSTACK: Finance\nLOCATION: Mexico City\nWORTH: yes\nREASON: fits\n---"
+
+    monkeypatch.setattr(scanner, "chat_with_llm", fake_llm)
+    jobs = [{"url": "https://careers.harbourenergy.com/job/Mexico-City-CFO/1", "title": "CFO",
+             "company": "Harbour Energy", "location": "Aberdeen, UK / London, UK",
+             "content": "Based in Mexico City."}]
+    out = _REAL_SCORE_JOBS(jobs, "resume", {"candidate": {"min_score": 60}})
+    assert "usually hires in: Aberdeen, UK / London, UK" in seen["prompt"]
+    assert "never copy the company's usual locations" in seen["prompt"]
+    assert out[0]["location_remote"] == "Mexico City"
